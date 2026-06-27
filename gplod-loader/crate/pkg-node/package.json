@@ -1,0 +1,12 @@
+{
+  "name": "gplod-core",
+  "description": "GeoParquet-LOD reader core (WASM): rtree_scale descent, scale selection, WKB->GPU transcode, in-WASM parquet read.",
+  "version": "0.1.0",
+  "files": [
+    "gplod_core_bg.wasm",
+    "gplod_core.js",
+    "gplod_core.d.ts"
+  ],
+  "main": "gplod_core.js",
+  "types": "gplod_core.d.ts"
+}

@@ -1,0 +1,33 @@
+{
+  "name": "geoparquet-lod-loader",
+  "version": "0.1.0",
+  "description": "Full-WASM GeoParquet-LOD reader: baked rtree_scale descent, scale selection, and zero-copy WKB->GPU transcode for deck.gl, kepler.gl, and MapLibre.",
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./deckgl": "./src/deckgl.js",
+    "./kepler": "./src/kepler.js",
+    "./maplibre": "./src/maplibre.js",
+    "./stac": "./src/stac.js",
+    "./collection": "./src/collection.js",
+    "./streaming": "./src/streaming.js",
+    "./wkb": "./src/wkb.js"
+  },
+  "files": ["src", "crate/pkg-web", "crate/pkg-node", "README.md"],
+  "scripts": {
+    "build:wasm": "cd crate && wasm-pack build --target web --out-dir pkg-web --release && wasm-pack build --target nodejs --out-dir pkg-node --release",
+    "verify": "node examples/node-full-verify.cjs && node examples/node-js-layer.mjs && node examples/node-collection-verify.mjs && node examples/node-stream-verify.mjs && node examples/node-edge-verify.mjs"
+  },
+  "keywords": ["geoparquet", "parquet", "wasm", "deck.gl", "kepler.gl", "maplibre", "lod", "gis", "rtree"],
+  "license": "Apache-2.0",
+  "peerDependencies": {
+    "@deck.gl/layers": ">=8.9.0",
+    "maplibre-gl": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deck.gl/layers": { "optional": true },
+    "maplibre-gl": { "optional": true }
+  }
+}

@@ -1,0 +1,265 @@
+"""GP-LOD writer — the normative pipeline (writer spec §W3).
+
+Promotes an ordinary vector source into a GeoParquet-LOD file: order -> row groups ->
+bbox covering -> selection stamping -> geometric levels -> assemble -> write ->
+embed index -> emit metadata + receipt -> validate.
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import shapely
+from pyproj import CRS, Transformer
+
+from . import metadata as meta_mod
+from . import receipt as receipt_mod
+from .bbox import compute_bounds, covering_struct_array
+from .config import WriterConfig
+from .geometric import generalize
+from .index import framing
+from .index import rtree_scale
+from .ordering import order_indices
+from .selection import VIS_MAX, VIS_MIN, stamp_visibility
+
+WRITER_NAME = "geoparquet-lod-py 0.1.1"
+
+
+@dataclass
+class WriteResult:
+    path: str
+    n_rows: int
+    geo_lod: dict
+    receipt: dict
+
+
+def _reproject(geoms: np.ndarray, src: str, dst: str) -> np.ndarray:
+    if CRS.from_user_input(src) == CRS.from_user_input(dst):
+        return geoms
+    t = Transformer.from_crs(src, dst, always_xy=True)
+
+    def fn(coords):
+        x, y = t.transform(coords[:, 0], coords[:, 1])
+        return np.column_stack([x, y])
+
+    return shapely.transform(geoms, fn)
+
+
+def _load_input(src):
+    """Return (geoms, attrs_df, input_crs, fmt, input_path)."""
+    import pandas as pd
+
+    if hasattr(src, "geometry") and hasattr(src, "to_crs"):  # GeoDataFrame
+        geoms = np.asarray(src.geometry.values)
+        attrs = pd.DataFrame(src.drop(columns=src.geometry.name)).reset_index(drop=True)
+        crs = str(src.crs) if src.crs else "EPSG:4326"
+        return geoms, attrs, crs, "geodataframe", None
+
+    path = str(src)
+    if path.endswith((".parquet", ".geoparquet")):
+        table = pq.read_table(path)
+        geo = json.loads((table.schema.metadata or {})[b"geo"])
+        primary = geo["primary_column"]
+        crs = _crs_from_geo(geo, primary)
+        wkb = table.column(primary).to_numpy(zero_copy_only=False)
+        geoms = shapely.from_wkb(wkb)
+        attrs = table.drop([primary]).to_pandas()
+        return geoms, attrs, crs, "geoparquet", path
+
+    import geopandas as gpd  # optional, for shapefile/gpkg/geojson/etc.
+    gdf = gpd.read_file(path)
+    geoms = np.asarray(gdf.geometry.values)
+    attrs = pd.DataFrame(gdf.drop(columns=gdf.geometry.name)).reset_index(drop=True)
+    crs = str(gdf.crs) if gdf.crs else "EPSG:4326"
+    return geoms, attrs, crs, path.split(".")[-1], path
+
+
+def _crs_from_geo(geo: dict, primary: str) -> str:
+    col = geo["columns"][primary]
+    crs = col.get("crs")
+    if crs is None:
+        return "OGC:CRS84"
+    return CRS.from_json_dict(crs).to_string() if isinstance(crs, dict) else str(crs)
+
+
+def write(src, config: WriterConfig | dict, output_path: str, *, validate: bool = True) -> WriteResult:
+    if isinstance(config, dict):
+        config = WriterConfig.from_dict(config)
+    out = config.output
+
+    # 1. Load -------------------------------------------------------------------------
+    geoms_in, attrs, input_crs, fmt, input_path = _load_input(src)
+    n = len(geoms_in)
+
+    # 2. Fingerprint (full read of input) ---------------------------------------------
+    if config.fingerprint.scope == "input_file" and input_path:
+        fp = receipt_mod.fingerprint(scope="input_file", input_path=input_path)
+    else:
+        fp = receipt_mod.fingerprint(scope="canonical_geometry", geoms=geoms_in, attrs=attrs)
+
+    # 3. Validate config --------------------------------------------------------------
+    config.validate(set(attrs.columns))
+
+    # 4. Reproject --------------------------------------------------------------------
+    primary_canon = _reproject(geoms_in, input_crs, out.canonical_crs)
+    has_levels = bool(config.geometric_levels)
+    work_simpl = (
+        _reproject(geoms_in, input_crs, config.simplification_crs) if has_levels else None
+    )
+
+    # 5. Order ------------------------------------------------------------------------
+    order = order_indices(primary_canon, config.ordering.curve, config.ordering.sort_point)
+    primary_canon = primary_canon[order]
+    attrs = attrs.iloc[order].reset_index(drop=True)
+    if work_simpl is not None:
+        work_simpl = work_simpl[order]
+
+    # 6. Row-group plan (deterministic) -----------------------------------------------
+    rgs = out.row_group_rows
+    num_groups = max(1, math.ceil(n / rgs)) if n else 1
+    rows_per_group = [rgs] * (num_groups - 1) + [n - rgs * (num_groups - 1)] if n else [0]
+
+    # 7. Bbox covering (canonical_crs) ------------------------------------------------
+    bounds = compute_bounds(primary_canon)
+
+    # 8. Selection stamping -----------------------------------------------------------
+    sel = stamp_visibility(attrs, config.selection_bands, mode=config.mode)
+    substitutions: list[dict] = list(sel.substitutions)
+
+    # 9. Geometric levels -------------------------------------------------------------
+    level_columns: dict[str, np.ndarray] = {}
+    levels_built: list[dict] = []
+    levels_meta: list[dict] = []
+    for lvl in config.geometric_levels:
+        gen = generalize(work_simpl, lvl.method, lvl.method_params, mode=config.mode)
+        canon = _reproject(gen.geoms, config.simplification_crs, out.canonical_crs)
+        level_columns[lvl.column] = shapely.to_wkb(canon)
+        if gen.method != lvl.method:
+            substitutions.append({
+                "requested": lvl.method, "substituted": gen.method,
+                "reason": "backend unavailable (best_effort, §8.4)",
+            })
+        levels_built.append({
+            "column": lvl.column, "method": gen.method, "backend": gen.backend,
+            "tolerance_crs_units": gen.tolerance_crs_units,
+            "input_avg_vertices": round(gen.input_avg_vertices, 3),
+            "output_avg_vertices": round(gen.output_avg_vertices, 3),
+        })
+        levels_meta.append({
+            "column": lvl.column, "source_column": out.primary_column,
+            "method": gen.method, "method_params": lvl.method_params,
+            "applicable_range": lvl.range.as_dict(), "backend": gen.backend,
+        })
+
+    # 10. Assemble table --------------------------------------------------------------
+    cols: dict[str, pa.Array] = {out.primary_column: pa.array(shapely.to_wkb(primary_canon), pa.binary())}
+    for c in attrs.columns:
+        cols[c] = pa.Array.from_pandas(attrs[c])
+    cols[out.bbox_column] = covering_struct_array(bounds, out.bbox_column)
+    cols[VIS_MIN] = pa.array(sel.vis_min, pa.float64())
+    cols[VIS_MAX] = pa.array(sel.vis_max, pa.float64())
+    for name, wkb in level_columns.items():
+        cols[name] = pa.array(wkb, pa.binary())
+    table = pa.table(cols)
+
+    # 11. Build index blobs (descriptors depend only on blob sizes) -------------------
+    scales = np.column_stack([sel.vis_min, sel.vis_max])
+    blobs: list[bytes] = []
+    index_descriptors: list[dict] = []
+    indexes_built: list[dict] = []
+    for idx in config.indexes:
+        if idx.kind == "rtree_scale":
+            payload, params = rtree_scale.build_payload(
+                bounds, scales,
+                node_size=idx.params.get("node_size", 16),
+                coord_type=idx.params.get("coord_type", "float64"),
+                scale_type=idx.params.get("scale_type", "float64"),
+            )
+            blobs.append(framing.make_blob("rtree_scale", payload))
+            index_descriptors.append({"kind": "rtree_scale", "params": params})
+            indexes_built.append({"kind": "rtree_scale", "entries": int(n)})
+        else:
+            if config.mode == "strict":
+                raise framing_missing(idx.kind)
+            substitutions.append({"requested": idx.kind, "substituted": "omitted",
+                                  "reason": "no builder for index kind (best_effort, §W7.4)"})
+    # footer_offset/length per blob (must match framing.embed_blobs).
+    total = sum(len(b) for b in blobs)
+    consumed = 0
+    for desc, blob in zip(index_descriptors, blobs):
+        desc["footer_offset"] = total - consumed
+        desc["length"] = len(blob)
+        consumed += len(blob)
+
+    # 12. Metadata + receipt ----------------------------------------------------------
+    selection_levels_meta = [{
+        "applicable_range": br.band.range.as_dict(),
+        "visibility_columns": {"min": VIS_MIN, "max": VIS_MAX},
+        "predicate_ast": br.predicate_ast,
+        "predicate_sql": br.predicate_sql,
+        "authored_in": br.band.authored_in,
+    } for br in sel.bands]
+
+    written_at = receipt_mod.now_iso()
+    processing = receipt_mod.build_processing(
+        writer=WRITER_NAME, mode=config.mode,
+        source={"format": fmt, "path_hint": input_path or "(in-memory)",
+                "input_rows": int(n), "input_crs": input_crs, "fingerprint": fp},
+        ordering_applied={"curve": config.ordering.curve, "sort_point": config.ordering.sort_point,
+                          "row_groups_written": num_groups, "rows_per_group": rows_per_group},
+        simplification_crs=config.simplification_crs if has_levels else None,
+        selection_bands=[{
+            "applicable_range": br.band.range.as_dict(),
+            "executed_sql": br.executed_sql, "matched_rows": br.matched_rows,
+            "engine": sel.engine,
+        } for br in sel.bands],
+        geometric_levels_built=levels_built,
+        indexes_built=indexes_built,
+        substitutions=substitutions,
+        written_at=written_at,
+    )
+
+    geo = meta_mod.build_geo(out.primary_column, out.canonical_crs, out.bbox_column,
+                             list(level_columns))
+    geo_lod = meta_mod.build_geo_lod(
+        primary=out.primary_column, canonical_crs=out.canonical_crs,
+        ordering={"curve": config.ordering.curve, "sort_point": config.ordering.sort_point,
+                  "row_group_rows": rgs},
+        geometric_levels=levels_meta, selection_levels=selection_levels_meta,
+        indexes=index_descriptors, processing=processing,
+    )
+    table = meta_mod.attach_metadata(table, geo, geo_lod)
+
+    # 13. Write Parquet, then splice index blobs before the footer --------------------
+    buf = pa.BufferOutputStream()
+    _comp = None if out.compression in ("none", None) else out.compression
+    pq.write_table(table, buf, row_group_size=rgs, compression=_comp)
+    parquet_bytes = buf.getvalue().to_pybytes()
+    final_bytes, embed_descs = framing.embed_blobs(parquet_bytes, blobs)
+    # sanity: embedded descriptors must match what we wrote into geo_lod
+    for d, e in zip(index_descriptors, embed_descs):
+        assert d["footer_offset"] == e["footer_offset"] and d["length"] == e["length"]
+
+    with open(output_path, "wb") as fh:
+        fh.write(final_bytes)
+
+    result = WriteResult(output_path, int(n), geo_lod, processing)
+
+    # 14. Post-write validation (§W11) ------------------------------------------------
+    if validate:
+        from .validate import validate_file
+        report = validate_file(output_path)
+        if not report["ok"]:
+            raise ValueError(f"post-write validation failed: {report['failures']}")
+    return result
+
+
+def framing_missing(kind: str) -> Exception:
+    return RuntimeError(
+        f"no builder for index kind {kind!r} (strict mode fails loud, §W7.4/§8.4). "
+        f"Supported: rtree_scale. Use mode=best_effort to omit it."
+    )

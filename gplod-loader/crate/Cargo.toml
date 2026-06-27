@@ -1,0 +1,50 @@
+[package]
+name = "gplod-core"
+version = "0.1.0"
+edition = "2021"
+description = "GeoParquet-LOD reader core (WASM): rtree_scale descent, scale selection, WKB->GPU transcode, in-WASM parquet read."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["parquet"]
+parquet = ["arrow2", "parquet2"]
+dev = ["console_error_panic_hook"]
+
+[dependencies]
+wasm-bindgen             = "0.2"
+js-sys                   = "0.3"
+serde                    = { version = "1", features = ["derive"] }
+serde_json               = "1"
+serde-wasm-bindgen       = "0.6"
+getrandom                = { version = "0.3", features = ["wasm_js"] }
+console_error_panic_hook = { version = "0.1", optional = true }
+
+# Full-WASM parquet read: arrow2 + parquet2 with pure-Rust codecs (snappy/gzip).
+# zstd is intentionally omitted (needs a C toolchain in wasm32); GP-LOD files for the
+# WASM path use snappy/gzip.  See README "Compression".  (Enabled in step 2.)
+arrow2 = { version = "0.18", default-features = false, features = [
+  "io_parquet",
+  "io_parquet_snappy",
+  "io_parquet_gzip",
+], optional = true }
+# Direct handle to parquet2 (the same version arrow2 uses) for per-column-chunk
+# statistics + metadata in the streaming reader.  default-features=false => no zstd.
+parquet2 = { version = "0.17.2", default-features = false, optional = true }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+# Newer rustc emits bulk-memory ops; tell wasm-opt to allow them.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ['-O', '--enable-bulk-memory', '--enable-sign-ext', '--enable-nontrapping-float-to-int', '--enable-mutable-globals']
+
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false
+
+[profile.release]
+opt-level     = "z"
+lto           = true
+strip         = true
+codegen-units = 1

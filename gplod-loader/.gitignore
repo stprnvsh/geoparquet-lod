@@ -1,0 +1,6 @@
+# Rust build artifacts (the published wasm lives in crate/pkg-web + crate/pkg-node).
+crate/target/
+node_modules/
+crate/testdata/*.wkb
+crate/testdata/*.offsets
+crate/testdata/*.bin

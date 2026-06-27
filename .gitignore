@@ -1,0 +1,33 @@
+# ── OS ──
+.DS_Store
+
+# ── Claude / editor state ──
+.claude/
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+
+# ── Rust / wasm-pack ──
+gplod-loader/crate/target/
+# NOTE: crate/pkg-web and crate/pkg-node (the built WASM) ARE committed so the
+# module + demo run straight from a clone. Regenerate them with `npm run build:wasm`.
+
+# ── Node ──
+node_modules/
+gplod-loader/demo/dist/
+
+# ── Large / generated demo + test data (regenerate, see READMEs) ──
+# demo data: `python examples/build_for_demo.py <input> gplod-loader/demo/public/data.geoparquet`
+gplod-loader/demo/public/*.geoparquet
+# loader dev-test fixtures (extracted from a sample file)
+gplod-loader/crate/testdata/
+
+# ── Secrets ──
+.env
