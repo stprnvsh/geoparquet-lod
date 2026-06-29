@@ -45,6 +45,8 @@ export class GPLODSource {
     this.primary = geoLod.primary_column;
     this.numRows = file.numRows;
     this._wkbCache = new Map();
+    this._soaCache = new Map();
+    this._attrCache = new Map();
     this._bounds = null;
     this._geomType = null;
     this._visMin = null;
@@ -110,6 +112,50 @@ export class GPLODSource {
     return c;
   }
 
+  /** The GeoArrow struct-of-arrays column for a scale's LOD geometry, or null (M2). */
+  soaColumnForScale(scale) {
+    const geomCol = this.geomColumnForScale(scale);
+    const soa = (this.geoLod.gpu && this.geoLod.gpu.soa) || [];
+    const m = soa.find((d) => d.source_column === geomCol);
+    return m ? m.column : null;
+  }
+
+  // Decode a SoA column straight to GPU binary in WASM (no WKB parse), whole-column + cached.
+  _soaColumn(name) {
+    let c = this._soaCache.get(name);
+    if (!c) {
+      const col = this.file.readSoa(name);
+      c = { positions: col.positions, startIndices: col.startIndices,
+            ringStarts: col.ringStarts, polyStarts: col.polyStarts, kind: col.kind };
+      this._soaCache.set(name, c);
+    }
+    return c;
+  }
+
+  // Slice the whole-column SoA GPU binary down to the selected rows (re-basing offsets).
+  _selectSoa(soa, rows, gt) {
+    const P = soa.positions, S = soa.startIndices;
+    if (gt === "point") {
+      const positions = new Float64Array(rows.length * 2);
+      for (let i = 0; i < rows.length; i++) { positions[i * 2] = P[rows[i] * 2]; positions[i * 2 + 1] = P[rows[i] * 2 + 1]; }
+      return { type: "point", positions };
+    }
+    // line: copy each feature's vertex run, rebuild startIndices
+    let total = 0;
+    for (const r of rows) total += S[r + 1] - S[r];
+    const positions = new Float64Array(total * 2);
+    const startIndices = new Uint32Array(rows.length + 1);
+    let o = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const a = S[r] * 2, b = S[r + 1] * 2;
+      positions.set(P.subarray(a, b), o);
+      o += b - a;
+      startIndices[i + 1] = o / 2;
+    }
+    return { type: "line", positions, startIndices, length: rows.length };
+  }
+
   get geometryType() {
     if (!this._geomType) {
       const c = this._wkbColumn(this.primary);
@@ -138,13 +184,24 @@ export class GPLODSource {
    * Query the source and produce GPU-ready binary for the chosen geometry LOD column.
    * Returns { count, rows, scale, zoom, geomColumn, geometryType, binary, attributes }.
    */
-  query({ bbox, zoom, scale, attributes = [] } = {}) {
+  query({ bbox, zoom, scale, attributes = [], gpu = true } = {}) {
     const s = scale != null ? scale : zoomToScale(zoom ?? 0);
     const rows = this.selectRows({ bbox, scale: s });
     const col = this.geomColumnForScale(s);
-    const wkb = this._wkbColumn(col);
     const gt = this.geometryType;
 
+    // GPU-direct path: if a struct-of-arrays column exists for this LOD, decode it straight to
+    // deck.gl/kepler binary in WASM (no WKB parse). Polygons still take the WKB path for now.
+    const soaCol = gpu && gt !== "polygon" ? this.soaColumnForScale(s) : null;
+    if (soaCol) {
+      const binary = this._selectSoa(this._soaColumn(soaCol), rows, gt);
+      const attrs = {};
+      for (const name of attributes) attrs[name] = this._gatherAttribute(name, rows);
+      return { count: rows.length, rows, scale: s, zoom: scaleToZoom(s),
+               geomColumn: soaCol, geometryType: gt, binary, attributes: attrs, gpuDirect: true };
+    }
+
+    const wkb = this._wkbColumn(col);
     let binary;
     if (gt === "point") {
       const positions = core.wkb_points_to_interleaved(wkb.buffer, wkb.offsets, rows);
@@ -175,28 +232,43 @@ export class GPLODSource {
       geometryType: gt,
       binary,
       attributes: attrs,
+      gpuDirect: false,
     };
   }
 
+  // Whole-column attribute, decoded ONCE and cached (numeric Float64Array, or a decoded string
+  // array). Without this, every viewport query re-decodes the entire column from Parquet.
+  _attrColumn(name) {
+    if (this._attrCache.has(name)) return this._attrCache.get(name);
+    let c = null;
+    try {
+      c = { kind: "f64", data: this.file.readF64(name) };
+    } catch {}
+    if (!c) {
+      try {
+        const u = this.file.readUtf8(name);
+        const dec = new TextDecoder();
+        const n = u.offsets.length - 1;
+        const strings = new Array(n);
+        for (let i = 0; i < n; i++) strings[i] = dec.decode(u.buffer.subarray(u.offsets[i], u.offsets[i + 1]));
+        c = { kind: "utf8", strings };
+      } catch {}
+    }
+    this._attrCache.set(name, c);
+    return c;
+  }
+
   _gatherAttribute(name, rows) {
-    try {
-      const col = this.file.readF64(name); // numeric
+    const col = this._attrColumn(name);
+    if (!col) return new Array(rows.length).fill(null); // absent -> aligned nulls (index parity)
+    if (col.kind === "f64") {
       const out = new Float64Array(rows.length);
-      for (let i = 0; i < rows.length; i++) out[i] = col[rows[i]];
+      for (let i = 0; i < rows.length; i++) out[i] = col.data[rows[i]];
       return out;
-    } catch {}
-    try {
-      const col = this.file.readUtf8(name); // string
-      const dec = new TextDecoder();
-      const out = new Array(rows.length);
-      for (let i = 0; i < rows.length; i++) {
-        const r = rows[i];
-        out[i] = dec.decode(col.buffer.subarray(col.offsets[r], col.offsets[r + 1]));
-      }
-      return out;
-    } catch {}
-    // Column absent from this source -> aligned nulls (keeps attribute/geometry index parity).
-    return new Array(rows.length).fill(null);
+    }
+    const out = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) out[i] = col.strings[rows[i]];
+    return out;
   }
 
   /** Release WASM memory held by this source (file, index, decoded-column cache). */
@@ -204,6 +276,8 @@ export class GPLODSource {
     try { this.index?.free(); } catch {}
     try { this.file?.free(); } catch {}
     this._wkbCache.clear();
+    this._soaCache.clear();
+    this._attrCache.clear();
     this._bounds = this._visMin = this._visMax = null;
   }
 }

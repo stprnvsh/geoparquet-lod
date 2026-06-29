@@ -124,6 +124,31 @@ class GpLodFile {
         }
     }
     /**
+     * Read a GeoArrow struct-of-arrays (SoA) geometry column directly into GPU-ready binary —
+     * interleaved [x0,y0,x1,y1,…] positions + per-feature `startIndices` (and ring/poly starts
+     * for polygons), with NO WKB parse.  The list offsets ARE the deck.gl startIndices.
+     * Geometry kind: 1=point, 2=polygon, 3=line.
+     * @param {string} name
+     * @returns {SoaColumn}
+     */
+    readSoa(name) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.gplodfile_readSoa(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return SoaColumn.__wrap(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * Read a UTF-8 string column as packed bytes + u32 offsets (n+1); JS slices to strings.
      * @param {string} name
      * @returns {WkbColumn}
@@ -607,6 +632,66 @@ class PolygonBinary {
 if (Symbol.dispose) PolygonBinary.prototype[Symbol.dispose] = PolygonBinary.prototype.free;
 exports.PolygonBinary = PolygonBinary;
 
+/**
+ * GPU-ready geometry decoded from a GeoArrow SoA column (M2 reader): interleaved positions and
+ * the offset buffers deck.gl/kepler ingest directly — no WKB parse.
+ */
+class SoaColumn {
+    static __wrap(ptr) {
+        const obj = Object.create(SoaColumn.prototype);
+        obj.__wbg_ptr = ptr;
+        SoaColumnFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        SoaColumnFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_soacolumn_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get kind() {
+        const ret = wasm.soacolumn_kind(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {Uint32Array}
+     */
+    get polyStarts() {
+        const ret = wasm.soacolumn_polyStarts(this.__wbg_ptr);
+        return takeObject(ret);
+    }
+    /**
+     * @returns {Float64Array}
+     */
+    get positions() {
+        const ret = wasm.soacolumn_positions(this.__wbg_ptr);
+        return takeObject(ret);
+    }
+    /**
+     * @returns {Uint32Array}
+     */
+    get ringStarts() {
+        const ret = wasm.soacolumn_ringStarts(this.__wbg_ptr);
+        return takeObject(ret);
+    }
+    /**
+     * @returns {Uint32Array}
+     */
+    get startIndices() {
+        const ret = wasm.soacolumn_startIndices(this.__wbg_ptr);
+        return takeObject(ret);
+    }
+}
+if (Symbol.dispose) SoaColumn.prototype[Symbol.dispose] = SoaColumn.prototype.free;
+exports.SoaColumn = SoaColumn;
+
 class StreamResult {
     static __wrap(ptr) {
         const obj = Object.create(StreamResult.prototype);
@@ -919,6 +1004,9 @@ const PathBinaryFinalization = (typeof FinalizationRegistry === 'undefined')
 const PolygonBinaryFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_polygonbinary_free(ptr, 1));
+const SoaColumnFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_soacolumn_free(ptr, 1));
 const StreamResultFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_streamresult_free(ptr, 1));

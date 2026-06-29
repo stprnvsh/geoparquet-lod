@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "data": "node range-server.mjs ./public 8787",
+    "dev": "node range-server.mjs ./public 8787 & vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "node range-server.mjs ./public 8787 & vite preview"
   },
   "dependencies": {
     "geoparquet-lod-loader": "file:..",

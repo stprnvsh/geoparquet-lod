@@ -38,8 +38,8 @@ def build_geo(primary: str, canonical_crs: str, bbox_column: str,
 
 def build_geo_lod(*, primary: str, canonical_crs: str, ordering: dict,
                   geometric_levels: list[dict], selection_levels: list[dict],
-                  indexes: list[dict], processing: dict) -> dict:
-    return {
+                  indexes: list[dict], processing: dict, dggs: list[dict] | None = None) -> dict:
+    out = {
         "version": SPEC_VERSION,
         "primary_column": primary,
         "canonical_crs": _crs_authority(canonical_crs),
@@ -49,6 +49,9 @@ def build_geo_lod(*, primary: str, canonical_crs: str, ordering: dict,
         "indexes": indexes,
         "processing": processing,
     }
+    if dggs:                       # optional DGGS cell-id columns (§7.4); omitted when empty
+        out["dggs"] = dggs
+    return out
 
 
 def _crs_authority(crs: str) -> dict:

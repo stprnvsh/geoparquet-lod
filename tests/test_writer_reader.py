@@ -169,7 +169,8 @@ def test_missing_index_builder_fails_loud(roads_gdf, tmp_path):
         "output": {"canonical_crs": "EPSG:4326"},
         "selection_bands": [{"range": {"min_scale": 1, "max_scale": 1e12},
                              "authored_in": "sql", "sql": "TRUE"}],
-        "indexes": [{"kind": "kdtree"}],
+        # quadtree is a reserved kind code (§7.4) with no builder yet — must fail loud.
+        "indexes": [{"kind": "quadtree"}],
         "mode": "strict",
     }
     with pytest.raises(RuntimeError, match="no builder for index kind"):

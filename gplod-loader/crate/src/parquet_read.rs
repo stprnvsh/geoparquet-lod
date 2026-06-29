@@ -5,7 +5,7 @@
 
 use std::io::Cursor;
 
-use arrow2::array::{Array, BinaryArray, PrimitiveArray, StructArray, Utf8Array};
+use arrow2::array::{Array, BinaryArray, ListArray, PrimitiveArray, StructArray, Utf8Array};
 use arrow2::io::parquet::read;
 use js_sys::{Float64Array, Uint32Array, Uint8Array};
 use serde_json::Value;
@@ -102,6 +102,63 @@ impl GpLodFile {
             out.extend_from_slice(p.values());
         }
         Ok(Float64Array::from(out.as_slice()))
+    }
+
+    /// Read a GeoArrow struct-of-arrays (SoA) geometry column directly into GPU-ready binary —
+    /// interleaved [x0,y0,x1,y1,…] positions + per-feature `startIndices` (and ring/poly starts
+    /// for polygons), with NO WKB parse.  The list offsets ARE the deck.gl startIndices.
+    /// Geometry kind: 1=point, 2=polygon, 3=line.
+    #[wasm_bindgen(js_name = readSoa)]
+    pub fn read_soa(&self, name: &str) -> Result<SoaColumn, JsValue> {
+        let arrays = self.column_arrays(name)?;
+        let mut pos: Vec<f64> = Vec::new();
+        let mut starts: Vec<u32> = vec![0];
+        let mut ring_starts: Vec<u32> = vec![0];
+        let mut poly_starts: Vec<u32> = vec![0];
+        let mut kind: u8 = 3;
+        for a in &arrays {
+            if let Some(la) = a.as_any().downcast_ref::<ListArray<i32>>() {
+                let vals = la.values();
+                if let Some(st) = vals.as_any().downcast_ref::<StructArray>() {
+                    kind = 3; // line: List<Struct<x,y>>
+                    let (xf, yf) = soa_xy(st)?;
+                    let o = la.offsets().buffer().as_slice();
+                    for r in 0..la.len() {
+                        for v in (o[r] as usize)..(o[r + 1] as usize) { pos.push(xf.value(v)); pos.push(yf.value(v)); }
+                        starts.push((pos.len() / 2) as u32);
+                    }
+                } else if let Some(inner) = vals.as_any().downcast_ref::<ListArray<i32>>() {
+                    kind = 2; // polygon: List<List<Struct<x,y>>>
+                    let st = inner.values().as_any().downcast_ref::<StructArray>()
+                        .ok_or_else(|| err("SoA polygon inner is not Struct<x,y>"))?;
+                    let (xf, yf) = soa_xy(st)?;
+                    let ro = inner.offsets().buffer().as_slice();  // ring -> vertices
+                    let po = la.offsets().buffer().as_slice();     // feature -> rings
+                    for r in 0..la.len() {
+                        for ring in (po[r] as usize)..(po[r + 1] as usize) {
+                            for v in (ro[ring] as usize)..(ro[ring + 1] as usize) { pos.push(xf.value(v)); pos.push(yf.value(v)); }
+                            ring_starts.push((pos.len() / 2) as u32);
+                        }
+                        poly_starts.push((ring_starts.len() - 1) as u32);
+                    }
+                } else {
+                    return Err(err("SoA column nesting unsupported (expected List<Struct> or List<List<Struct>>)"));
+                }
+            } else if let Some(st) = a.as_any().downcast_ref::<StructArray>() {
+                kind = 1; // point: Struct<x,y>
+                let (xf, yf) = soa_xy(st)?;
+                for i in 0..st.len() { pos.push(xf.value(i)); pos.push(yf.value(i)); starts.push((pos.len() / 2) as u32); }
+            } else {
+                return Err(err("not a GeoArrow SoA column (expected a List/Struct geometry)"));
+            }
+        }
+        Ok(SoaColumn {
+            positions: Float64Array::from(pos.as_slice()),
+            start_indices: Uint32Array::from(starts.as_slice()),
+            ring_starts: Uint32Array::from(ring_starts.as_slice()),
+            poly_starts: Uint32Array::from(poly_starts.as_slice()),
+            kind,
+        })
     }
 
     /// Read a binary (WKB) column as packed bytes + u32 offsets (n+1).
@@ -221,6 +278,44 @@ impl WkbColumn {
     pub fn offsets(&self) -> Uint32Array {
         self.offsets.clone()
     }
+}
+
+/// GPU-ready geometry decoded from a GeoArrow SoA column (M2 reader): interleaved positions and
+/// the offset buffers deck.gl/kepler ingest directly — no WKB parse.
+#[wasm_bindgen]
+pub struct SoaColumn {
+    positions: Float64Array,
+    start_indices: Uint32Array,
+    ring_starts: Uint32Array,
+    poly_starts: Uint32Array,
+    kind: u8,
+}
+
+#[wasm_bindgen]
+impl SoaColumn {
+    #[wasm_bindgen(getter)]
+    pub fn positions(&self) -> Float64Array { self.positions.clone() }
+    #[wasm_bindgen(getter, js_name = startIndices)]
+    pub fn start_indices(&self) -> Uint32Array { self.start_indices.clone() }
+    #[wasm_bindgen(getter, js_name = ringStarts)]
+    pub fn ring_starts(&self) -> Uint32Array { self.ring_starts.clone() }
+    #[wasm_bindgen(getter, js_name = polyStarts)]
+    pub fn poly_starts(&self) -> Uint32Array { self.poly_starts.clone() }
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> u8 { self.kind }
+}
+
+/// Find the x / y child arrays of a GeoArrow separated `Struct<x,y[,z]>` coordinate array.
+fn soa_xy<'a>(st: &'a StructArray) -> Result<(&'a PrimitiveArray<f64>, &'a PrimitiveArray<f64>), JsValue> {
+    let fields = st.values();
+    let names: Vec<&str> = match st.data_type() {
+        arrow2::datatypes::DataType::Struct(fs) => fs.iter().map(|f| f.name.as_str()).collect(),
+        _ => return Err(err("SoA coord is not a struct")),
+    };
+    let col = |w: &str| names.iter().position(|n| *n == w)
+        .and_then(|i| fields[i].as_any().downcast_ref::<PrimitiveArray<f64>>());
+    Ok((col("x").ok_or_else(|| err("SoA struct missing x"))?,
+        col("y").ok_or_else(|| err("SoA struct missing y"))?))
 }
 
 /// Offset-from-footer blob extraction (§7.2) + strip the 16-byte GPLD header (§7.3).

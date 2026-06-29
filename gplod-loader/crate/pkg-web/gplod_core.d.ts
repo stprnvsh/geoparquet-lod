@@ -17,6 +17,13 @@ export class GpLodFile {
      */
     readF64(name: string): Float64Array;
     /**
+     * Read a GeoArrow struct-of-arrays (SoA) geometry column directly into GPU-ready binary —
+     * interleaved [x0,y0,x1,y1,…] positions + per-feature `startIndices` (and ring/poly starts
+     * for polygons), with NO WKB parse.  The list offsets ARE the deck.gl startIndices.
+     * Geometry kind: 1=point, 2=polygon, 3=line.
+     */
+    readSoa(name: string): SoaColumn;
+    /**
      * Read a UTF-8 string column as packed bytes + u32 offsets (n+1); JS slices to strings.
      */
     readUtf8(name: string): WkbColumn;
@@ -116,6 +123,21 @@ export class PolygonBinary {
     readonly primitivePolygonIndices: Uint32Array;
 }
 
+/**
+ * GPU-ready geometry decoded from a GeoArrow SoA column (M2 reader): interleaved positions and
+ * the offset buffers deck.gl/kepler ingest directly — no WKB parse.
+ */
+export class SoaColumn {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    readonly kind: number;
+    readonly polyStarts: Uint32Array;
+    readonly positions: Float64Array;
+    readonly ringStarts: Uint32Array;
+    readonly startIndices: Uint32Array;
+}
+
 export class StreamResult {
     private constructor();
     free(): void;
@@ -180,6 +202,7 @@ export interface InitOutput {
     readonly __wbg_gplodplan_free: (a: number, b: number) => void;
     readonly __wbg_pathbinary_free: (a: number, b: number) => void;
     readonly __wbg_polygonbinary_free: (a: number, b: number) => void;
+    readonly __wbg_soacolumn_free: (a: number, b: number) => void;
     readonly __wbg_streamresult_free: (a: number, b: number) => void;
     readonly __wbg_wkbcolumn_free: (a: number, b: number) => void;
     readonly gplodfile_geo: (a: number, b: number) => void;
@@ -188,6 +211,7 @@ export interface InitOutput {
     readonly gplodfile_numRows: (a: number) => number;
     readonly gplodfile_readBbox: (a: number, b: number, c: number, d: number) => void;
     readonly gplodfile_readF64: (a: number, b: number, c: number, d: number) => void;
+    readonly gplodfile_readSoa: (a: number, b: number, c: number, d: number) => void;
     readonly gplodfile_readUtf8: (a: number, b: number, c: number, d: number) => void;
     readonly gplodfile_readWkb: (a: number, b: number, c: number, d: number) => void;
     readonly gplodfile_rtreeScalePayload: (a: number, b: number) => void;
@@ -220,6 +244,11 @@ export interface InitOutput {
     readonly polygonbinary_primitivePolygonIndices: (a: number) => number;
     readonly select_bbox_scale: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => number;
     readonly setup: () => void;
+    readonly soacolumn_kind: (a: number) => number;
+    readonly soacolumn_polyStarts: (a: number) => number;
+    readonly soacolumn_positions: (a: number) => number;
+    readonly soacolumn_ringStarts: (a: number) => number;
+    readonly soacolumn_startIndices: (a: number) => number;
     readonly streamresult_attrBuffer: (a: number) => number;
     readonly streamresult_attrF64: (a: number) => number;
     readonly streamresult_attrKind: (a: number) => number;

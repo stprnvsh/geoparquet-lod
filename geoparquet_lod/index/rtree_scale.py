@@ -148,3 +148,98 @@ def build_payload(bounds: np.ndarray, scales: np.ndarray, *, node_size: int = 16
         "scale_convention": "denominator",
     }
     return payload, params
+
+
+# --------------------------------------------------------------------------- #
+# Out-of-core construction (continent scale).                                  #
+#                                                                              #
+# The in-RAM path (build_levels + serialize) allocates the whole leaf array    #
+# AND the whole serialized byte string at once — ~35 GB at 250M rows, and it   #
+# aggregates parents in a Python loop (O(n/node_size) iterations).  The two    #
+# functions below build the SAME bytes from an on-disk leaf memmap: the big    #
+# level-0 array never enters RAM (it is streamed in chunks), parent levels are #
+# reduced with vectorised reshape+min/max, and the payload is written directly #
+# to the output file.  Verified byte-identical to serialize(build_levels(...)).#
+# --------------------------------------------------------------------------- #
+
+# Indices into a (·,6) box row, split by reduction direction.
+_MIN_FIELDS = (0, 1, 4)  # minx, miny, min_scale  -> reduce with min
+_MAX_FIELDS = (2, 3, 5)  # maxx, maxy, max_scale  -> reduce with max
+
+
+def _reduce_parents(child, child_len, node_size, chunk_parents=1_000_000):
+    """One bottom-up level: group `child` (memmap or ndarray) into parents of
+    `node_size`, reducing min/max fields.  Processed in chunks so a memmap child
+    is never fully materialised."""
+    n_parents = (child_len + node_size - 1) // node_size
+    parents = np.empty((n_parents, 6), dtype=np.float64)
+    for p0 in range(0, n_parents, chunk_parents):
+        p1 = min(p0 + chunk_parents, n_parents)
+        lo, hi = p0 * node_size, min(p1 * node_size, child_len)
+        block = np.asarray(child[lo:hi])              # materialise just this chunk
+        full = (p1 - p0) * node_size
+        if block.shape[0] < full:                     # pad the last ragged group
+            pad = np.empty((full - block.shape[0], 6), np.float64)
+            pad[:, _MIN_FIELDS] = np.inf
+            pad[:, _MAX_FIELDS] = -np.inf
+            block = np.vstack([block, pad])
+        block = block.reshape(p1 - p0, node_size, 6)
+        for f in _MIN_FIELDS:
+            parents[p0:p1, f] = block[:, :, f].min(axis=1)
+        for f in _MAX_FIELDS:
+            parents[p0:p1, f] = block[:, :, f].max(axis=1)
+    return parents
+
+
+def build_levels_above(leaves: np.ndarray, n: int, node_size: int) -> list[np.ndarray]:
+    """Bottom-up parent levels (level 1 .. root) from an on-disk leaf memmap.
+
+    Level 0 (the leaves) stays on disk and is NOT returned.  Level 1 has
+    ceil(n/node_size) rows (small) and every higher level is smaller still, so
+    the returned list is comfortably in RAM even for a whole continent."""
+    above: list[np.ndarray] = []
+    child, child_len = leaves, n
+    while child_len > 1:
+        parents = _reduce_parents(child, child_len, node_size)
+        above.append(parents)
+        child, child_len = parents, len(parents)
+    return above
+
+
+def serialize_streaming(out, leaves: np.ndarray, n: int, levels_above: list[np.ndarray],
+                        node_size: int, coord_type: str = "float64",
+                        scale_type: str = "float64") -> int:
+    """Write the GPLD-framed rtree_scale blob straight to file object `out`.
+
+    Byte-for-byte identical to ``framing.make_blob("rtree_scale",
+    serialize(build_levels(...)))`` but the level-0 records are streamed from the
+    `leaves` memmap in chunks instead of materialising the whole payload.
+    Returns the number of bytes written (the full framed blob length)."""
+    from . import framing
+
+    cc, sc = _COORD_CODE[coord_type], _COORD_CODE[scale_type]
+    rec_dtype = np.dtype([("spatial", _COORD_DTYPE[cc], (4,)), ("scale", _SCALE_DTYPE[sc], (2,))])
+    rec_size = rec_dtype.itemsize
+    num_levels = 1 + len(levels_above)
+    payload_len = 24 + (8 + n * rec_size) + sum(8 + len(lv) * rec_size for lv in levels_above)
+
+    # GPLD framing header (§7.3) + rtree header (§7.4.1).
+    out.write(framing.MAGIC + struct.pack("<HHQ", framing.HEADER_VERSION,
+                                          framing.KIND_CODES["rtree_scale"], payload_len))
+    out.write(struct.pack("<QIIII", n, node_size, num_levels, cc, sc))
+
+    def _emit(level, count):
+        out.write(struct.pack("<Q", count))
+        CH = 2_000_000
+        for i0 in range(0, count, CH):
+            i1 = min(i0 + CH, count)
+            block = np.asarray(level[i0:i1])
+            rec = np.empty(i1 - i0, dtype=rec_dtype)
+            rec["spatial"] = block[:, 0:4]
+            rec["scale"] = block[:, 4:6]
+            out.write(rec.tobytes())
+
+    _emit(leaves, n)                       # level 0 — streamed from the memmap
+    for lv in levels_above:                # levels 1..root — already in RAM
+        _emit(lv, len(lv))
+    return framing.HEADER_SIZE + payload_len

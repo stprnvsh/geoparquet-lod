@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "pybind11>=2.10", "setuptools-rust>=1.7"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -17,10 +17,17 @@ dependencies = [
     "pandas>=2.0",
     "pyproj>=3.4",
     "PyYAML>=6.0",
+    "simplification>=0.7",  # Visvalingam–Whyatt backend (rust `geo`, BlueOak-1.0.0)
+    "h3>=4.0",              # H3 DGGS engine (Uber H3 C lib via h3-py, Apache-2.0)
+    "s2sphere>=0.2",        # S2 DGGS engine (pure-Python, Apache-2.0; no wheel cliff)
+    "python-geohash>=0.8",  # Geohash DGGS / ordering engine (MIT)
+    "geoindex-rs>=0.2",     # packed Hilbert R-tree + kd-tree index builders (rust geo-index)
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "geopandas>=1.0"]
+dev = ["pytest>=7", "geopandas>=1.0", "mapbox-earcut>=1.0", "mapbox-vector-tile>=2.0", "pmtiles>=3.0"]
+# Full mapping-spec extras: GPU pre-tessellation (M7) and MVT/PMTiles export (M6).
+mapping = ["mapbox-earcut>=1.0", "mapbox-vector-tile>=2.0", "pmtiles>=3.0"]
 
 [project.scripts]
 gplod = "geoparquet_lod.cli:main"

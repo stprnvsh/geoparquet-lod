@@ -8,7 +8,7 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use arrow2::array::{Array, BinaryArray, PrimitiveArray, StructArray, Utf8Array};
+use arrow2::array::{Array, BinaryArray, ListArray, PrimitiveArray, StructArray, Utf8Array};
 use arrow2::datatypes::Schema;
 use arrow2::io::parquet::read::{self, FileMetaData};
 use js_sys::{Float64Array, Uint32Array, Uint8Array};
@@ -272,6 +272,12 @@ impl GpLodPlan {
 
         let mut wkb: Vec<u8> = Vec::new();
         let mut offs: Vec<u32> = vec![0];
+        // GeoArrow struct-of-arrays accumulators (M2 streaming): if the geom column is List<Struct>
+        // (line) or Struct (point) we decode straight to coords — no WKB parse.
+        let mut soa_coords: Vec<f64> = Vec::new();
+        let mut soa_offs: Vec<u32> = vec![0];
+        let mut is_soa = false;
+        let mut soa_point = false;
         let mut bounds: Vec<f64> = Vec::new();
         let mut vmin: Vec<f64> = Vec::new();
         let mut vmax: Vec<f64> = Vec::new();
@@ -283,8 +289,24 @@ impl GpLodPlan {
         for chunk in fr {
             let chunk = chunk.map_err(err)?;
             let arrays = chunk.arrays();
-            let b = arrays[gi].as_any().downcast_ref::<BinaryArray<i32>>().ok_or_else(|| err("geometry column is not Binary/WKB"))?;
-            for r in 0..b.len() { wkb.extend_from_slice(b.value(r)); offs.push(wkb.len() as u32); }
+            let garr = arrays[gi].as_ref();
+            if let Some(la) = garr.as_any().downcast_ref::<ListArray<i32>>() {
+                is_soa = true; // line SoA: List<Struct<x,y>>
+                let st = la.values().as_any().downcast_ref::<StructArray>().ok_or_else(|| err("SoA values not Struct"))?;
+                let (xf, yf) = soa_xy(st)?;
+                let o = la.offsets().buffer().as_slice();
+                for r in 0..la.len() {
+                    for v in (o[r] as usize)..(o[r + 1] as usize) { soa_coords.push(xf.value(v)); soa_coords.push(yf.value(v)); }
+                    soa_offs.push((soa_coords.len() / 2) as u32);
+                }
+            } else if let Some(st) = garr.as_any().downcast_ref::<StructArray>() {
+                is_soa = true; soa_point = true; // point SoA: Struct<x,y>
+                let (xf, yf) = soa_xy(st)?;
+                for r in 0..st.len() { soa_coords.push(xf.value(r)); soa_coords.push(yf.value(r)); soa_offs.push((soa_coords.len() / 2) as u32); }
+            } else {
+                let b = garr.as_any().downcast_ref::<BinaryArray<i32>>().ok_or_else(|| err("geometry column is not Binary/WKB or a line/point SoA"))?;
+                for r in 0..b.len() { wkb.extend_from_slice(b.value(r)); offs.push(wkb.len() as u32); }
+            }
             let st = arrays[bi].as_any().downcast_ref::<StructArray>().ok_or_else(|| err("bbox column is not a struct"))?;
             push_bbox(st, &mut bounds)?;
             extend_f64(arrays[vmini].as_ref(), &mut vmin)?;
@@ -314,20 +336,42 @@ impl GpLodPlan {
             }
         }
 
-        // Transcode the selected geometries per geometry kind.
-        let gk = sniff_kind(&wkb, &offs);
         let mut result = StreamResult::empty();
         result.count = selected.len() as u32;
-        result.geom_kind = gk;
-        match gk {
-            1 => { result.positions = transcode::points_to_interleaved_for(&wkb, &offs, &selected); }
-            2 => {
-                let (p, ring, poly) = transcode::polygons_to_binary_for(&wkb, &offs, &selected);
-                result.positions = p; result.ring_starts = ring; result.poly_starts = poly;
+        if is_soa {
+            // GPU-direct: slice the decoded SoA coords for selected rows (no WKB parse).
+            if soa_point {
+                result.geom_kind = 1;
+                let mut positions = Vec::with_capacity(selected.len() * 2);
+                for &r in &selected { let r = r as usize; positions.push(soa_coords[r * 2]); positions.push(soa_coords[r * 2 + 1]); }
+                result.positions = positions;
+            } else {
+                result.geom_kind = 3;
+                let mut positions: Vec<f64> = Vec::new();
+                let mut line_starts: Vec<u32> = vec![0];
+                for &r in &selected {
+                    let r = r as usize;
+                    let a = soa_offs[r] as usize * 2;
+                    let b = soa_offs[r + 1] as usize * 2;
+                    positions.extend_from_slice(&soa_coords[a..b]);
+                    line_starts.push((positions.len() / 2) as u32);
+                }
+                result.positions = positions;
+                result.line_starts = line_starts;
             }
-            _ => {
-                let (p, starts) = transcode::lines_to_path_for(&wkb, &offs, &selected);
-                result.positions = p; result.line_starts = starts;
+        } else {
+            let gk = sniff_kind(&wkb, &offs);
+            result.geom_kind = gk;
+            match gk {
+                1 => { result.positions = transcode::points_to_interleaved_for(&wkb, &offs, &selected); }
+                2 => {
+                    let (p, ring, poly) = transcode::polygons_to_binary_for(&wkb, &offs, &selected);
+                    result.positions = p; result.ring_starts = ring; result.poly_starts = poly;
+                }
+                _ => {
+                    let (p, starts) = transcode::lines_to_path_for(&wkb, &offs, &selected);
+                    result.positions = p; result.line_starts = starts;
+                }
             }
         }
 
@@ -362,6 +406,18 @@ fn push_bbox(st: &StructArray, out: &mut Vec<f64>) -> Result<(), JsValue> {
     let (a, b, c, d) = (col("xmin").ok_or_else(|| err("xmin"))?, col("ymin").ok_or_else(|| err("ymin"))?, col("xmax").ok_or_else(|| err("xmax"))?, col("ymax").ok_or_else(|| err("ymax"))?);
     for i in 0..st.len() { out.push(a.value(i)); out.push(b.value(i)); out.push(c.value(i)); out.push(d.value(i)); }
     Ok(())
+}
+
+fn soa_xy<'a>(st: &'a StructArray) -> Result<(&'a PrimitiveArray<f64>, &'a PrimitiveArray<f64>), JsValue> {
+    let fields = st.values();
+    let names: Vec<&str> = match st.data_type() {
+        arrow2::datatypes::DataType::Struct(fs) => fs.iter().map(|f| f.name.as_str()).collect(),
+        _ => return Err(err("SoA coord is not a struct")),
+    };
+    let col = |w: &str| names.iter().position(|n| *n == w)
+        .and_then(|i| fields[i].as_any().downcast_ref::<PrimitiveArray<f64>>());
+    Ok((col("x").ok_or_else(|| err("SoA struct missing x"))?,
+        col("y").ok_or_else(|| err("SoA struct missing y"))?))
 }
 
 fn sniff_kind(wkb: &[u8], offs: &[u32]) -> u8 {

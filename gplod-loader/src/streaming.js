@@ -83,6 +83,11 @@ export class GPLODStreamSource {
     return this.geoLod.primary_column;
   }
 
+  /** Release the WASM footer/plan held by this streaming source. */
+  free() {
+    try { this.plan?.free(); } catch {}
+  }
+
   /** Row-group indices that could contribute at this viewport + scale (footer-stat pruning). */
   pruneRowGroups(bbox, scale) {
     const [qx0, qy0, qx1, qy1] = bbox;
@@ -103,10 +108,21 @@ export class GPLODStreamSource {
    * row groups — not the whole file, not whole row-group spans.  Returns
    *   { count, geomColumn, binary, attributes, rowGroupsFetched, rowGroupsTotal, bytesFetched, columnsFetched }
    */
-  async query({ bbox, zoom, scale, attribute } = {}) {
+  async query({ bbox, zoom, scale, attribute, attributes, gpu = true } = {}) {
+    attribute = attribute || (attributes && attributes[0]) || undefined;
     const s = scale != null ? scale : zoomToScale(zoom ?? 0);
     const rgs = this.pruneRowGroups(bbox, s);
-    const col = this.geomColumnForScale(s);
+    const lodCol = this.geomColumnForScale(s);
+    // Coarse "overview" levels store geometry for only a few important classes (empty elsewhere),
+    // so a continental view fetches + decodes far less.  Surface which classes when one is active.
+    const lodLevel = (this.geoLod.geometric_levels || []).find((g) => g.column === lodCol);
+    const overviewClasses = lodLevel && lodLevel.overview ? lodLevel.overview.classes : null;
+    // GPU-direct streaming: when `gpu` and a struct-of-arrays column exists for this LOD geometry
+    // (line/point), project + decode IT instead of WKB — same viewport pruning + byte-range fetch,
+    // no WKB parse.  `gpu:false` forces the WKB (CPU transcode) path even when SoA is present.
+    const soa = gpu ? (this.geoLod.gpu && this.geoLod.gpu.soa || []).find((d) => d.source_column === lodCol) : null;
+    const useSoa = soa && [0, 1, 4, 5].includes(soa.geometry_type); // point/line/multi (not polygon)
+    const col = useSoa ? soa.column : lodCol;
 
     // The exact columns WASM will project (must match streamQuery's projection).
     const names = [col, this.plan.bboxColumn, this.plan.visMinColumn, this.plan.visMaxColumn];
@@ -153,21 +169,22 @@ export class GPLODStreamSource {
       binary = { type: "polygon", positions: res.positions, polygonIndices: res.polygonIndices, primitivePolygonIndices: res.primitivePolygonIndices, length: res.count };
     else binary = { type: "line", positions: res.positions, startIndices: res.startIndices, length: res.count };
 
-    const attributes = {};
+    const attrOut = {};
     if (attribute) {
       if (res.attrKind === 2) {
-        attributes[attribute] = res.attrF64; // numeric
+        attrOut[attribute] = res.attrF64; // numeric
       } else {
         const buf = res.attrBuffer, offs = res.attrOffsets, dec = new TextDecoder();
         const arr = new Array(res.count);
         for (let i = 0; i < res.count; i++) arr[i] = dec.decode(buf.subarray(offs[i], offs[i + 1]));
-        attributes[attribute] = arr;
+        attrOut[attribute] = arr;
       }
     }
 
     return {
       count: res.count, scale: s, zoom: scaleToZoom(s),
-      geomColumn: col, geometryType: binary.type, binary, attributes,
+      geomColumn: col, geometryType: binary.type, binary, attributes: attrOut, gpuDirect: !!useSoa,
+      overview: overviewClasses,
       rowGroupsFetched: rgs.length, rowGroupsTotal: this.numRowGroups,
       bytesFetched, requests: merged.length, columnsFetched: names,
     };

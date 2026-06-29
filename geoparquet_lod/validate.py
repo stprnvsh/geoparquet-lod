@@ -66,7 +66,19 @@ def validate_file(path: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         check("index_agreement", False, repr(exc))
 
-    return {"ok": not failures, "failures": failures, "checks": checks}
+    # 5. Mapping-spec descriptor / conformance (M0, §8) ------------------------------
+    from . import mapping as mapping_mod
+    desc = geo_lod.get("descriptor")
+    if desc is not None:  # if a descriptor is present it MUST be well-formed
+        check("descriptor_valid", mapping_mod.descriptor_is_valid(desc),
+              "descriptor missing bounds/scale_range/scale_binding/layers")
+    stamped = geo_lod.get("conformance")
+    computed = mapping_mod.conformance_class(geo_lod)
+    if stamped is not None:  # stamped class MUST match what the metadata actually supports
+        check("conformance_agreement", stamped == computed,
+              f"stamped conformance {stamped!r} != computed {computed!r}")
+
+    return {"ok": not failures, "failures": failures, "checks": checks, "conformance": computed}
 
 
 def _selection_agreement(table, geo_lod) -> bool:

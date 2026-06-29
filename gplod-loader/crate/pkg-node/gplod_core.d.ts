@@ -17,6 +17,13 @@ export class GpLodFile {
      */
     readF64(name: string): Float64Array;
     /**
+     * Read a GeoArrow struct-of-arrays (SoA) geometry column directly into GPU-ready binary —
+     * interleaved [x0,y0,x1,y1,…] positions + per-feature `startIndices` (and ring/poly starts
+     * for polygons), with NO WKB parse.  The list offsets ARE the deck.gl startIndices.
+     * Geometry kind: 1=point, 2=polygon, 3=line.
+     */
+    readSoa(name: string): SoaColumn;
+    /**
      * Read a UTF-8 string column as packed bytes + u32 offsets (n+1); JS slices to strings.
      */
     readUtf8(name: string): WkbColumn;
@@ -114,6 +121,21 @@ export class PolygonBinary {
     readonly polygonIndices: Uint32Array;
     readonly positions: Float64Array;
     readonly primitivePolygonIndices: Uint32Array;
+}
+
+/**
+ * GPU-ready geometry decoded from a GeoArrow SoA column (M2 reader): interleaved positions and
+ * the offset buffers deck.gl/kepler ingest directly — no WKB parse.
+ */
+export class SoaColumn {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    readonly kind: number;
+    readonly polyStarts: Uint32Array;
+    readonly positions: Float64Array;
+    readonly ringStarts: Uint32Array;
+    readonly startIndices: Uint32Array;
 }
 
 export class StreamResult {

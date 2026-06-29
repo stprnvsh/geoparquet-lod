@@ -1,0 +1,21 @@
+[package]
+name = "gplod_simplify_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust simplification backends for GeoParquet-LOD (pyo3 binding to the geo crate)."
+license = "Apache-2.0"
+
+[lib]
+name = "_simplify_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py310"] }
+geo = "0.28"
+lindel = "0.1"      # Hilbert + Morton u64 keys (ordering accelerators)
+h3o = "0.7"         # H3 cell ids (BSD-3, pure-Rust)
+s2 = "0.0.12"       # S2 cell ids (Apache-2.0, pure-Rust)
+
+[profile.release]
+opt-level = 3
+lto = true

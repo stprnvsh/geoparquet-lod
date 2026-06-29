@@ -59,6 +59,61 @@ See the [spec](geoparquet-lod-spec.md) for the full normative details.
 
 ---
 
+## Pluggable engines — choose any method
+
+Simplification, ordering, indexing and DGGS are **declared, open identifiers** (§5.3, §6.4, §7.4):
+a *method* names an algorithm, an *engine* is a tested implementation, and you pick the engine
+(`method_params.engine` / `ordering.engine` / per-index `engine`). Each engine wraps a tested
+reference library rather than a bespoke port; an engine whose library isn't installed is simply
+unavailable (strict mode fails loud, best-effort substitutes — §8.4). Defaults are pure-pip;
+native engines (C++ via pybind11, Rust via pyo3) register as optional accelerators.
+
+| Layer | Methods | Engines (default first) |
+|---|---|---|
+| **Geometric simplification** | `douglas_peucker` | `geos` (shapely) · `psimpl` (C++) · `rust` (geo) |
+| | `visvalingam` / `_whyatt` | `simplification` (rust geo) · `rust` |
+| | `reumann_witkam`, `opheim`, `lang` | `psimpl` (C++ reference) |
+| | `zhao_saalfeld` | `cpp` (clean-room sleeve) |
+| **Ordering curve** (row sort key) | `hilbert`, `z`/`morton` | `numpy` · `rust` (lindel) |
+| | `geohash`, `s2`, `h3` | python ref · rust (geohash / s2 / h3o) |
+| **DGGS cell columns** | `s2`, `h3`, `geohash` | s2sphere/h3-py/python-geohash · rust (s2 / h3o) |
+| **Embedded index** | `rtree_scale` (scale-fused, WASM-read) | `numpy` |
+| | `hilbert_rtree`, `kdtree` | `geo-index` (flatbush bytes) |
+| | `grid` | `numpy` |
+| | `quadtree`, `hilbert_range` | *reserved (no builder yet)* |
+
+The Rust/Python engines for a DGGS system produce **identical** cell ids (e.g. `h3o` ≡ `h3-py`),
+so engine choice is a pure speed/packaging trade-off, never a change in meaning.
+
+```python
+config = {
+    "ordering": {"curve": "h3", "resolution": 9, "engine": "h3o"},   # any curve, any engine
+    "geometric_levels": [
+        {"column": "geometry_z10", "range": {"min_scale": 1e5, "max_scale": 1e12},
+         "method": "visvalingam", "method_params": {"tolerance": 40.0, "engine": "rust"}},
+    ],
+    "cell_columns": [                                                 # DGGS cell-id columns
+        {"column": "s2_13", "system": "s2", "resolution": 13},
+        {"column": "h3_8",  "system": "h3", "resolution": 8},
+    ],
+    "indexes": [
+        {"kind": "rtree_scale"},                                     # scale-fused (browser reader)
+        {"kind": "hilbert_rtree", "engine": "geo-index"},            # flatbush packed R-tree
+        {"kind": "kdtree"}, {"kind": "grid", "params": {"nx": 64, "ny": 64}},
+    ],
+}
+```
+
+Native engines are optional. Build them in-place for speed:
+
+```bash
+bash geoparquet_lod/_csrc/build.sh    # C++ (psimpl + Zhao–Saalfeld sleeve)  → needs a C++ compiler + pybind11
+bash geoparquet_lod/_rs/build.sh      # Rust (geo, lindel, h3o, s2)          → needs cargo
+# or `pip install .` builds both via setuptools + setuptools-rust
+```
+
+---
+
 ## Quickstart
 
 ### 1 · Create a GP-LOD file (Python)
@@ -162,7 +217,9 @@ regional GP-LOD files and route a viewport to the shards it touches with a STAC 
 ## Status
 
 - **Spec:** `0.1.1-draft` — not stable, subject to change before a stable release.
-- **Python reference (`geoparquet_lod`):** writer + reader + validator + CLI. `pytest` → 32 tests pass.
+- **Python reference (`geoparquet_lod`):** writer + reader + validator + CLI, with pluggable
+  simplification / ordering / DGGS / index engines (pure-pip defaults + optional C++ & Rust
+  native accelerators). `pytest` → 106 tests pass.
 - **WASM loader (`gplod-loader`):** writer-output reader, `rtree_scale` descent, WKB→GPU
   transcode, full-WASM parquet decode (snappy/gzip), byte-range streaming, STAC routing,
   deck.gl / kepler.gl / MapLibre adapters. Node verification suite + Rust unit test pass.
@@ -177,9 +234,14 @@ This is a draft for review and a working reference, not a stabilized standard.
 geoparquet-lod/
 ├── geoparquet-lod-spec.md          # format spec
 ├── geoparquet-lod-writer-spec.md   # writer spec
-├── pyproject.toml
-├── geoparquet_lod/                 # Python reference: writer, reader, index, validator, CLI
-├── tests/                          # pytest
+├── pyproject.toml                  # also builds the native extensions (setuptools-rust + pybind11)
+├── geoparquet_lod/                 # Python reference: writer, reader, validator, CLI
+│   ├── geometric.py                # simplification engine registry (shapely/psimpl/rust)
+│   ├── ordering.py · cells.py      # ordering-curve + DGGS cell-id engine registries
+│   ├── index/ (builders.py, …)     # index-kind builder registry (rtree_scale, geo-index, grid)
+│   ├── _csrc/                      # C++ extension (pybind11): psimpl + Zhao–Saalfeld sleeve
+│   └── _rs/                        # Rust extension (pyo3): geo, lindel, h3o, s2
+├── tests/                          # pytest (106)
 ├── examples/                       # build_for_demo.py, winterthur_build.py, shard_winterthur.py, …
 └── gplod-loader/                   # full-WASM reader (npm: geoparquet-lod-loader)
     ├── crate/                      # Rust → wasm-pack (pkg-web, pkg-node)

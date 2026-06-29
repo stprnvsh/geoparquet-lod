@@ -12,12 +12,17 @@ async function defaultLoader(url) {
 }
 
 export class GPLODCollection {
-  /** shards: [{ id, url, bbox }].  opts.loader(url)->Uint8Array lets Node/tests inject fs. */
-  constructor(shards, { loader = defaultLoader, maxLoaded = 64 } = {}) {
+  /** shards: [{ id, url, bbox }].
+   *  opts.loader(url)->Uint8Array lets Node/tests inject fs (whole-shard mode).
+   *  opts.sourceFactory(url)->Promise<source> overrides how a shard is opened — e.g.
+   *  `(url) => GPLODStreamSource.fromUrl(url)` to byte-range-stream each shard instead of
+   *  loading it whole. The source just needs a `.query({bbox,zoom,scale,attributes})`. */
+  constructor(shards, { loader = defaultLoader, maxLoaded = 64, sourceFactory } = {}) {
     this.shards = shards;
     this.loader = loader;
     this.maxLoaded = maxLoaded;
-    this._sources = new Map(); // url -> Promise<GPLODSource> (insertion order = LRU)
+    this.sourceFactory = sourceFactory || ((url) => loader(url).then((b) => GPLODSource.fromBytes(b)));
+    this._sources = new Map(); // url -> Promise<source> (insertion order = LRU)
     this._geometryType = null;
   }
 
@@ -36,14 +41,14 @@ export class GPLODCollection {
       this._sources.set(url, p);
       return p;
     }
-    p = this.loader(url).then((bytes) => GPLODSource.fromBytes(bytes));
+    p = this.sourceFactory(url);
     this._sources.set(url, p);
     // LRU eviction (free WASM memory of the least-recently-used shard)
     while (this._sources.size > this.maxLoaded) {
       const oldest = this._sources.keys().next().value;
       const ev = this._sources.get(oldest);
       this._sources.delete(oldest);
-      Promise.resolve(ev).then((src) => { try { src.free(); } catch {} }).catch(() => {});
+      Promise.resolve(ev).then((src) => { try { src.free?.(); } catch {} }).catch(() => {});
     }
     return p;
   }
@@ -51,6 +56,17 @@ export class GPLODCollection {
   /** Shards whose footprint intersects the viewport (all shards if bbox omitted). */
   route(bbox) {
     return bbox ? shardsForBbox(this.shards, bbox) : this.shards.slice();
+  }
+
+  /** Union of all shard footprints [minx, miny, maxx, maxy] (for centring a map). */
+  bounds() {
+    let mnx = Infinity, mny = Infinity, mxx = -Infinity, mxy = -Infinity;
+    for (const s of this.shards) {
+      if (!s.bbox) continue;
+      mnx = Math.min(mnx, s.bbox[0]); mny = Math.min(mny, s.bbox[1]);
+      mxx = Math.max(mxx, s.bbox[2]); mxy = Math.max(mxy, s.bbox[3]);
+    }
+    return Number.isFinite(mnx) ? [mnx, mny, mxx, mxy] : null;
   }
 
   /**
@@ -62,13 +78,22 @@ export class GPLODCollection {
     const results = await Promise.all(
       hits.map(async (s) => {
         const src = await this._source(s.url);
-        return { id: s.id, result: src.query({ bbox, zoom, scale, attributes }) };
+        const result = await Promise.resolve(src.query({ bbox, zoom, scale, attributes }));
+        return { id: s.id, result };
       })
     );
     if (results[0]) this._geometryType = results[0].result.geometryType;
     const live = results.filter((r) => r.result.count > 0);
     const merged = mergeResults(live.map((r) => r.result), attributes, this._geometryType);
-    return { ...merged, perShard: results };
+    return {
+      ...merged,
+      perShard: results,
+      shardsRouted: hits.length,
+      shardsWithData: live.length,
+      shardsTotal: this.shards.length,
+      bytesFetched: results.reduce((a, r) => a + (r.result.bytesFetched || 0), 0),
+      rowGroupsFetched: results.reduce((a, r) => a + (r.result.rowGroupsFetched || 0), 0),
+    };
   }
 }
 

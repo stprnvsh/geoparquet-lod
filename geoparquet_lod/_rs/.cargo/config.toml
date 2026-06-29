@@ -1,0 +1,7 @@
+# pyo3 extension-module: leave CPython symbols undefined, resolved at import time by the
+# interpreter.  Needed when building with `cargo build` directly (maturin sets this itself).
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

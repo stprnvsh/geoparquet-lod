@@ -21,6 +21,12 @@ KIND_CODES = {
     "grid": 4,
     "quadtree": 5,
     "hilbert_range": 6,
+    # 7-15 reserved for future spatial indexes; 16+ for encoding / render / tile blobs (§7.4).
+    "gpu_geometry": 16,    # M5: quantized int32 SoA geometry
+    "tess_mesh": 17,       # M7: pre-tessellated polygon meshes
+    "tile_pyramid": 18,    # M4: {z}/{x}/{y} -> byte-range directory into this file
+    "tile_payloads": 19,   # pre-encoded MVT/MLT tiles (opt-in)
+    "maplibre_style": 20,  # embedded MapLibre style JSON (opt-in)
 }
 KIND_NAMES = {v: k for k, v in KIND_CODES.items()}
 

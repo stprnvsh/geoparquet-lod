@@ -19,12 +19,29 @@ class OutputCfg:
     row_group_rows: int = 75000
     bbox_column: str = "bbox"
     compression: str = "zstd"          # zstd (spec default) | snappy | gzip | none (W4.5)
+    gpu_soa: bool = False              # M2: also emit GeoArrow struct-of-arrays geometry columns
+    gpu_quantize: bool = False         # M5: also embed a quantized int32 gpu_geometry blob
+    gpu_quantize_bits: int = 24        # M5: quantization grid resolution per axis
+    gpu_tessellate: bool = False       # M7: also embed pre-tessellated polygon meshes (tess_mesh)
+    tile_pyramid: bool = False         # M4: also embed a {z}/{x}/{y} -> row-group directory
+    tile_pyramid_max_depth: int = 10   # M4: cap directory depth above minzoom (then fall back)
 
 
 @dataclass
 class OrderingCfg:
-    curve: str = "hilbert"
+    curve: str = "hilbert"            # hilbert | z | morton | geohash | s2 | h3 | none
     sort_point: str = "centroid"
+    engine: str | None = None         # pick an ordering engine; None => curve default
+    resolution: int | None = None     # DGGS curves (geohash/s2/h3): cell resolution; None => finest
+
+
+@dataclass
+class CellColumnCfg:
+    """A DGGS cell-id column added to the output (§7.4 cell index)."""
+    column: str                       # output column name, e.g. "h3_8"
+    system: str                       # s2 | h3 | geohash
+    resolution: int | None = None     # cell level/resolution (None => finest)
+    engine: str | None = None         # pick an encoder engine; None => system default
 
 
 @dataclass
@@ -59,6 +76,7 @@ class GeometricLevel:
 class IndexCfg:
     kind: str
     params: dict = field(default_factory=dict)
+    engine: str | None = None         # pick a builder engine; None => kind default
 
 
 @dataclass
@@ -73,7 +91,9 @@ class WriterConfig:
     ordering: OrderingCfg = field(default_factory=OrderingCfg)
     selection_bands: list[SelectionBand] = field(default_factory=list)
     geometric_levels: list[GeometricLevel] = field(default_factory=list)
+    cell_columns: list[CellColumnCfg] = field(default_factory=list)
     indexes: list[IndexCfg] = field(default_factory=list)
+    descriptor: dict = field(default_factory=dict)   # M0: human-authored dataset-descriptor fields
     mode: str = "strict"             # "strict" | "best_effort"
     fingerprint: FingerprintCfg = field(default_factory=FingerprintCfg)
 
@@ -102,11 +122,18 @@ class WriterConfig:
             )
             for g in (d.get("geometric_levels") or [])
         ]
-        indexes = [IndexCfg(kind=i["kind"], params=i.get("params", {})) for i in (d.get("indexes") or [])]
+        cell_columns = [
+            CellColumnCfg(column=c["column"], system=c["system"],
+                          resolution=c.get("resolution"), engine=c.get("engine"))
+            for c in (d.get("cell_columns") or [])
+        ]
+        indexes = [IndexCfg(kind=i["kind"], params=i.get("params", {}), engine=i.get("engine"))
+                   for i in (d.get("indexes") or [])]
         fp = FingerprintCfg(**(d.get("fingerprint") or {}))
         return cls(
             output=out, ordering=order, selection_bands=bands,
-            geometric_levels=levels, indexes=indexes,
+            geometric_levels=levels, cell_columns=cell_columns, indexes=indexes,
+            descriptor=d.get("descriptor") or {},
             mode=d.get("mode", "strict"), fingerprint=fp,
         )
 

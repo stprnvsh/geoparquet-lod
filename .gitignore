@@ -26,8 +26,14 @@ gplod-loader/demo/dist/
 # ── Large / generated demo + test data (regenerate, see READMEs) ──
 # demo data: `python examples/build_for_demo.py <input> gplod-loader/demo/public/data.geoparquet`
 gplod-loader/demo/public/*.geoparquet
+gplod-loader/demo/public/ch_shards/
 # loader dev-test fixtures (extracted from a sample file)
 gplod-loader/crate/testdata/
 
 # ── Secrets ──
 .env
+*.so
+geoparquet_lod/_simplify*.so
+target/
+geoparquet_lod/_rs/target/
+Cargo.lock

@@ -17,13 +17,19 @@ import shapely
 from pyproj import CRS, Transformer
 
 from . import metadata as meta_mod
+from . import cells
+from . import gpu_geometry as gpu_geometry_mod
+from . import mapping as mapping_mod
 from . import receipt as receipt_mod
+from . import soa as soa_mod
+from . import tess_mesh as tess_mesh_mod
 from .bbox import compute_bounds, covering_struct_array
 from .config import WriterConfig
 from .geometric import generalize
+from .index import builders as index_builders
 from .index import framing
-from .index import rtree_scale
-from .ordering import order_indices
+from .index import tile_pyramid as tile_pyramid_mod
+from .ordering import _representative_points, order_indices
 from .selection import VIS_MAX, VIS_MIN, stamp_visibility
 
 WRITER_NAME = "geoparquet-lod-py 0.1.1"
@@ -112,7 +118,14 @@ def write(src, config: WriterConfig | dict, output_path: str, *, validate: bool 
     )
 
     # 5. Order ------------------------------------------------------------------------
-    order = order_indices(primary_canon, config.ordering.curve, config.ordering.sort_point)
+    # DGGS curves (geohash/s2/h3) order by a cell id and need lon/lat — reproject to 4326
+    # (a no-op when canonical_crs is already 4326).  Hilbert/Morton order in canonical_crs.
+    order_geoms = primary_canon
+    if config.ordering.curve in ("geohash", "s2", "h3"):
+        order_geoms = _reproject(primary_canon, out.canonical_crs, "EPSG:4326")
+    order = order_indices(order_geoms, config.ordering.curve, config.ordering.sort_point,
+                          engine=config.ordering.engine,
+                          params={"resolution": config.ordering.resolution})
     primary_canon = primary_canon[order]
     attrs = attrs.iloc[order].reset_index(drop=True)
     if work_simpl is not None:
@@ -134,10 +147,14 @@ def write(src, config: WriterConfig | dict, output_path: str, *, validate: bool 
     level_columns: dict[str, np.ndarray] = {}
     levels_built: list[dict] = []
     levels_meta: list[dict] = []
+    # M2: keep the geometry objects (per column) so we can also emit struct-of-arrays columns.
+    soa_sources: dict[str, np.ndarray] = {out.primary_column: primary_canon} if out.gpu_soa else {}
     for lvl in config.geometric_levels:
         gen = generalize(work_simpl, lvl.method, lvl.method_params, mode=config.mode)
         canon = _reproject(gen.geoms, config.simplification_crs, out.canonical_crs)
         level_columns[lvl.column] = shapely.to_wkb(canon)
+        if out.gpu_soa:
+            soa_sources[lvl.column] = canon
         if gen.method != lvl.method:
             substitutions.append({
                 "requested": lvl.method, "substituted": gen.method,
@@ -164,33 +181,103 @@ def write(src, config: WriterConfig | dict, output_path: str, *, validate: bool 
     cols[VIS_MAX] = pa.array(sel.vis_max, pa.float64())
     for name, wkb in level_columns.items():
         cols[name] = pa.array(wkb, pa.binary())
+
+    # 10.4 GPU-ready struct-of-arrays geometry columns (M2; optional, unaware reader ignores) -
+    gpu_soa_meta: list[dict] = []
+    for gname2, gobjs in soa_sources.items():
+        try:
+            arr, sdesc = soa_mod.geoms_to_soa(gobjs)
+        except Exception as exc:  # noqa: BLE001
+            if config.mode == "strict":
+                raise
+            substitutions.append({"requested": f"soa:{gname2}", "substituted": "omitted",
+                                  "reason": f"SoA encode failed (best_effort, §8.4): {exc!r}"})
+            continue
+        soa_col = gname2 + soa_mod.SOA_SUFFIX
+        cols[soa_col] = arr
+        gpu_soa_meta.append({"column": soa_col, "source_column": gname2, **sdesc})
+
+    # 10.5 DGGS cell-id columns (plain uint64 columns; unaware readers ignore them) ----
+    dggs_meta: list[dict] = []
+    if config.cell_columns:
+        g4326 = _reproject(primary_canon, out.canonical_crs, "EPSG:4326")
+        clon, clat = _representative_points(g4326, "centroid")
+        for cc in config.cell_columns:
+            try:
+                ids, eng, desc = cells.encode(cc.system, clon, clat, cc.resolution, cc.engine)
+            except KeyError as e:
+                if config.mode == "strict":
+                    raise
+                substitutions.append({"requested": f"cell:{cc.system}", "substituted": "omitted",
+                                      "reason": f"no DGGS engine (best_effort, §8.4): {e}"})
+                continue
+            cols[cc.column] = pa.array(ids, pa.uint64())
+            dggs_meta.append({"column": cc.column, "system": cc.system,
+                              "resolution": cc.resolution, "engine": eng, "backend": desc})
     table = pa.table(cols)
 
-    # 11. Build index blobs (descriptors depend only on blob sizes) -------------------
+    # 11. Build footer-external blobs (index + GPU geometry) --------------------------
+    # All GPLD blobs are concatenated before the footer; footer_offset/length is computed over
+    # them in append order (must match framing.embed_blobs). Index descriptors go to
+    # geo_lod.indexes; gpu_geometry / tess_mesh descriptors go to geo_lod.gpu.
     scales = np.column_stack([sel.vis_min, sel.vis_max])
     blobs: list[bytes] = []
+    descs_in_order: list[dict] = []      # parallel to `blobs`; patched with footer_offset/length
     index_descriptors: list[dict] = []
+    gpu_descriptors: list[dict] = []
     indexes_built: list[dict] = []
     for idx in config.indexes:
-        if idx.kind == "rtree_scale":
-            payload, params = rtree_scale.build_payload(
-                bounds, scales,
-                node_size=idx.params.get("node_size", 16),
-                coord_type=idx.params.get("coord_type", "float64"),
-                scale_type=idx.params.get("scale_type", "float64"),
-            )
-            blobs.append(framing.make_blob("rtree_scale", payload))
-            index_descriptors.append({"kind": "rtree_scale", "params": params})
-            indexes_built.append({"kind": "rtree_scale", "entries": int(n)})
-        else:
+        try:
+            blob, params, entries, eng = index_builders.build(
+                idx.kind, bounds, scales, idx.params, engine=idx.engine)
+        except KeyError:
             if config.mode == "strict":
                 raise framing_missing(idx.kind)
             substitutions.append({"requested": idx.kind, "substituted": "omitted",
                                   "reason": "no builder for index kind (best_effort, §W7.4)"})
-    # footer_offset/length per blob (must match framing.embed_blobs).
+            continue
+        d = {"kind": idx.kind, "params": params}
+        blobs.append(blob); descs_in_order.append(d); index_descriptors.append(d)
+        indexes_built.append({"kind": idx.kind, "entries": int(entries), "engine": eng})
+
+    if out.gpu_quantize and n:            # M5 — quantized int32 SoA geometry blob (kind 16)
+        gblob, gdesc = gpu_geometry_mod.build(primary_canon, bits=out.gpu_quantize_bits)
+        gdesc["source_column"] = out.primary_column
+        blobs.append(gblob); descs_in_order.append(gdesc); gpu_descriptors.append(gdesc)
+
+    if out.gpu_tessellate and n:          # M7 — pre-tessellated polygon meshes (kind 17)
+        try:
+            mblob, mdesc = tess_mesh_mod.build(primary_canon)
+            mdesc["source_column"] = out.primary_column
+            blobs.append(mblob); descs_in_order.append(mdesc); gpu_descriptors.append(mdesc)
+        except tess_mesh_mod.NotPolygonal:
+            if config.mode == "strict":
+                raise
+            substitutions.append({"requested": "tess_mesh", "substituted": "omitted",
+                                  "reason": "tessellation needs (Multi)Polygon geometry (best_effort, §8.4)"})
+
+    tile_descriptor: dict | None = None
+    if out.tile_pyramid and n:            # M4 — {z}/{x}/{y} -> row-group directory (kind 18)
+        rg_starts = np.cumsum([0] + rows_per_group)
+        per_rg = np.empty((num_groups, 6))
+        for i in range(num_groups):
+            a, b = int(rg_starts[i]), int(rg_starts[i + 1])
+            bb, sc = bounds[a:b], scales[a:b]
+            per_rg[i] = [bb[:, 0].min(), bb[:, 1].min(), bb[:, 2].max(), bb[:, 3].max(),
+                         sc[:, 0].min(), sc[:, 1].max()]
+        ext = [float(bounds[:, 0].min()), float(bounds[:, 1].min()),
+               float(bounds[:, 2].max()), float(bounds[:, 3].max())]
+        mnz = max(0, math.floor(mapping_mod.zoom_at_scale(float(scales[:, 1].max()))))
+        # Cap the directory depth: a precomputed tile→row-group map densifies at high zoom; beyond
+        # `maxzoom` the reader falls back to ordinary bbox+scale row-group pruning (configurable).
+        mxz = min(math.ceil(mapping_mod.zoom_at_scale(float(scales[:, 0].min()))),
+                  mnz + int(out.tile_pyramid_max_depth), 24)
+        tblob, tile_descriptor = tile_pyramid_mod.build(per_rg, ext, minzoom=mnz, maxzoom=mxz)
+        blobs.append(tblob); descs_in_order.append(tile_descriptor)
+
     total = sum(len(b) for b in blobs)
     consumed = 0
-    for desc, blob in zip(index_descriptors, blobs):
+    for desc, blob in zip(descs_in_order, blobs):
         desc["footer_offset"] = total - consumed
         desc["length"] = len(blob)
         consumed += len(blob)
@@ -210,6 +297,7 @@ def write(src, config: WriterConfig | dict, output_path: str, *, validate: bool 
         source={"format": fmt, "path_hint": input_path or "(in-memory)",
                 "input_rows": int(n), "input_crs": input_crs, "fingerprint": fp},
         ordering_applied={"curve": config.ordering.curve, "sort_point": config.ordering.sort_point,
+                          "engine": config.ordering.engine, "resolution": config.ordering.resolution,
                           "row_groups_written": num_groups, "rows_per_group": rows_per_group},
         simplification_crs=config.simplification_crs if has_levels else None,
         selection_bands=[{
@@ -228,16 +316,60 @@ def write(src, config: WriterConfig | dict, output_path: str, *, validate: bool 
     geo_lod = meta_mod.build_geo_lod(
         primary=out.primary_column, canonical_crs=out.canonical_crs,
         ordering={"curve": config.ordering.curve, "sort_point": config.ordering.sort_point,
+                  "engine": config.ordering.engine, "resolution": config.ordering.resolution,
                   "row_group_rows": rgs},
         geometric_levels=levels_meta, selection_levels=selection_levels_meta,
-        indexes=index_descriptors, processing=processing,
+        indexes=index_descriptors, processing=processing, dggs=dggs_meta,
     )
+
+    # 12.5 Mapping-spec layer (M0): self-describing descriptor + conformance class --------
+    extent = ([float(bounds[:, 0].min()), float(bounds[:, 1].min()),
+               float(bounds[:, 2].max()), float(bounds[:, 3].max())] if n else [0.0, 0.0, 0.0, 0.0])
+    gtype = str(shapely.get_type_id(primary_canon[0])) if n else None
+    gname = {0: "Point", 1: "LineString", 2: "LinearRing", 3: "Polygon",
+             4: "MultiPoint", 5: "MultiLineString", 6: "MultiPolygon", 7: "GeometryCollection"}
+    info = {
+        **(config.descriptor or {}),
+        "geometry_type": gname.get(int(gtype)) if gtype is not None else None,
+        "fields": {c: str(table.schema.field(c).type) for c in attrs.columns},
+    }
+    geo_lod["descriptor"] = mapping_mod.build_descriptor(geo_lod, extent, info=info)
+    geo_lod["conformance"] = mapping_mod.conformance_class(geo_lod)
+
+    # M1 — fast Parquet-native page encodings. DELTA_BINARY_PACKED on the (sorted-ish) uint64 DGGS
+    # cell ids; the visibility floats stay DICTIONARY-encoded — only a handful of distinct scale
+    # values, so it compresses hard AND stays decodable by the WASM reader's arrow2 (which does not
+    # support BYTE_STREAM_SPLIT, and the reader decodes vis_min/max for Tier-1 selection).
+    _names = set(table.schema.names)
+    col_encoding = {c.column: "DELTA_BINARY_PACKED" for c in config.cell_columns if c.column in _names}
+    if col_encoding:
+        geo_lod["encodings"] = {"attribute_streams": col_encoding}
+    if gpu_soa_meta or gpu_descriptors:   # M2/M5/M7: declare GPU-ready geometry encodings
+        gpu_block: dict = {}
+        if gpu_soa_meta:
+            gpu_block["soa"] = gpu_soa_meta
+        if gpu_descriptors:
+            gpu_block["blobs"] = gpu_descriptors
+        geo_lod["gpu"] = gpu_block
+    if tile_descriptor:                   # M4: declare the tile directory
+        geo_lod["tiles"] = tile_descriptor
+
     table = meta_mod.attach_metadata(table, geo, geo_lod)
 
     # 13. Write Parquet, then splice index blobs before the footer --------------------
+    # M1 — fast Parquet-native page encodings on the hot Tier-1 columns. These are standard
+    # Parquet encodings an unaware reader decodes natively (no format change): BYTE_STREAM_SPLIT
+    # for the float visibility columns, DELTA_BINARY_PACKED for the (sorted-ish) uint64 DGGS cell
+    # ids; dictionary stays on everything else.
     buf = pa.BufferOutputStream()
     _comp = None if out.compression in ("none", None) else out.compression
-    pq.write_table(table, buf, row_group_size=rgs, compression=_comp)
+    try:
+        pq.write_table(table, buf, row_group_size=rgs, compression=_comp,
+                       column_encoding=col_encoding or None,
+                       use_dictionary=[n for n in table.schema.names if n not in col_encoding])
+    except (pa.lib.ArrowNotImplementedError, ValueError, OSError):
+        buf = pa.BufferOutputStream()                          # fall back to a plain write
+        pq.write_table(table, buf, row_group_size=rgs, compression=_comp)
     parquet_bytes = buf.getvalue().to_pybytes()
     final_bytes, embed_descs = framing.embed_blobs(parquet_bytes, blobs)
     # sanity: embedded descriptors must match what we wrote into geo_lod

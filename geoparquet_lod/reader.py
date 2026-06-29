@@ -42,6 +42,29 @@ class GPLODReader:
                 return lvl["column"]
         return self.primary
 
+    def descriptor(self) -> dict | None:
+        """Self-describing dataset descriptor (M0): bounds, scale/zoom range, layers, … or None."""
+        return self.geo_lod.get("descriptor")
+
+    def conformance(self) -> str:
+        """Declared conformance class: 'core' | 'extended' | 'mapping' (§8)."""
+        from . import mapping as _m
+        return self.geo_lod.get("conformance") or _m.conformance_class(self.geo_lod)
+
+    def geom_column_for_zoom(self, zoom: float) -> str:
+        """Pick the geometric level column for a WebMercator zoom (M0 scale↔zoom binding)."""
+        from . import mapping as _m
+        return self.geom_column_for_scale(_m.scale_at_zoom(zoom))
+
+    def tile_row_groups(self, z: int, x: int, y: int) -> list[int]:
+        """Row groups serving WebMercator tile {z,x,y} via the embedded tile_pyramid (M4)."""
+        td = self.geo_lod.get("tiles")
+        if not td:
+            return []
+        from .index import framing, tile_pyramid
+        _, payload = framing.parse_blob(framing.extract_blob(self.bytes, td["footer_offset"], td["length"]))
+        return tile_pyramid.query(payload, z, x, y)
+
     def _bounds(self) -> np.ndarray:
         bbox_meta = self.geo_lod  # bbox column name via geo covering
         geo = self.table.schema.metadata.get(b"geo")
