@@ -86,22 +86,34 @@ export default function App() {
     if (!src) return;
     let cancelled = false;
     setBusy(true);
+    const ctl = new AbortController(); // stale in-flight range fetches die when the view moves on
     const h = setTimeout(async () => {
       const vp = new WebMercatorViewport({ ...viewState, width: size.width, height: size.height });
       const [minx, miny, maxx, maxy] = vp.getBounds();
+      // Query a padded viewport (PAD× each half-axis): small pans land on already-drawn
+      // geometry instead of an empty map while the next query streams in.
+      const PAD = 1.25;
+      const cx = (minx + maxx) / 2, cy = (miny + maxy) / 2;
+      const hw = ((maxx - minx) / 2) * PAD, hh = ((maxy - miny) / 2) * PAD;
+      const bbox = [cx - hw, cy - hh, cx + hw, cy + hh];
       try {
         const result = await (src.gpu
-          ? src.source.query({ bbox: [minx, miny, maxx, maxy], zoom: viewState.zoom, attributes: [src.ds.field], gpu: gpuMode })
-          : src.source.query({ bbox: [minx, miny, maxx, maxy], zoom: viewState.zoom, attribute: src.ds.field, gpu: gpuMode }));
+          ? src.source.query({ bbox, zoom: viewState.zoom, attributes: [src.ds.field], gpu: gpuMode })
+          : src.source.query({ bbox, zoom: viewState.zoom, attribute: src.ds.field, gpu: gpuMode, signal: ctl.signal }));
         if (cancelled) return;
         const layer = result.count > 0
           ? makeDeckLayer(result, { PathLayer, ScatterplotLayer, SolidPolygonLayer, id: "d", color: colorFn(src.ds.scheme, src.ds.field, result), getWidth: widthFn(src.ds.scheme, src.ds.field, result) })
           : null;
         setRender({ layer, result });
-      } catch (e) { if (!cancelled) setErr(String(e)); }
+        // Idle prefetch: warm the byte cache for this padded view at the NEXT finer LOD too,
+        // so zooming in renders from memory. Aborted the moment the view moves on.
+        if (!src.gpu && src.source.prefetch) {
+          src.source.prefetch({ bbox, zoom: viewState.zoom, attribute: src.ds.field, gpu: gpuMode, signal: ctl.signal }).catch(() => {});
+        }
+      } catch (e) { if (!cancelled && e?.name !== "AbortError") setErr(String(e)); }
       finally { if (!cancelled) setBusy(false); }
     }, 160);
-    return () => { cancelled = true; clearTimeout(h); };
+    return () => { cancelled = true; clearTimeout(h); ctl.abort(); };
   }, [src, viewState, size, gpuMode]);
 
   return (
@@ -160,7 +172,10 @@ function Hud({ src, dsId, result, viewState, err, busy, gpuMode }) {
             {result.rowGroupsTotal != null && (
               <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid #2a2f3a" }}>
                 {row("row groups in view", `${result.rowGroupsFetched}/${result.rowGroupsTotal}`, "#7fd1ff")}
+                {result.pruning && row("pruned via", result.pruning === "tile_pyramid" ? "tile directory" : "footer stats", "#7fd1ff")}
+                {result.requests != null && row("range requests", `${result.requests}`)}
                 {row("bytes this view", `${(result.bytesFetched / 1e6).toFixed(2)} MB`, "#8ce99a")}
+                {result.bytesCached > 0 && row("from cache", `${(result.bytesCached / 1e6).toFixed(2)} MB`, "#8ce99a")}
                 {row("of file", pct.toFixed(pct < 1 ? 2 : 0) + "%", pct < 10 ? "#8ce99a" : "#f0a020")}
               </div>
             )}

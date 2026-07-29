@@ -1,6 +1,6 @@
 {
   "name": "geoparquet-lod-loader",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Full-WASM GeoParquet-LOD reader: baked rtree_scale descent, scale selection, and zero-copy WKB->GPU transcode for deck.gl, kepler.gl, and MapLibre.",
   "type": "module",
   "main": "./src/index.js",
@@ -18,7 +18,7 @@
   "files": ["src", "crate/pkg-web", "crate/pkg-node", "README.md"],
   "scripts": {
     "build:wasm": "cd crate && wasm-pack build --target web --out-dir pkg-web --release && wasm-pack build --target nodejs --out-dir pkg-node --release",
-    "verify": "node examples/node-full-verify.cjs && node examples/node-js-layer.mjs && node examples/node-collection-verify.mjs && node examples/node-stream-verify.mjs && node examples/node-edge-verify.mjs"
+    "verify": "node examples/node-full-verify.cjs && node examples/node-js-layer.mjs && node examples/node-collection-verify.mjs && node examples/node-stream-verify.mjs && node examples/node-stream-cache-verify.mjs && node examples/node-edge-verify.mjs"
   },
   "keywords": ["geoparquet", "parquet", "wasm", "deck.gl", "kepler.gl", "maplibre", "lod", "gis", "rtree"],
   "license": "Apache-2.0",

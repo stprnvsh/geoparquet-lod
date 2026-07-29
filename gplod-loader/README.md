@@ -111,16 +111,39 @@ re-based) into a single deck.gl layer.
 ```js
 import { GPLODStreamSource } from "geoparquet-lod-loader/streaming";
 
-const src = await GPLODStreamSource.fromUrl("https://…/shard.geoparquet"); // tail fetch only
-const r = await src.query({ bbox, zoom, attribute: "type" });
-// r.rowGroupsFetched / r.rowGroupsTotal · r.bytesFetched  — only surviving row groups were fetched
+const src = await GPLODStreamSource.fromUrl("https://…/shard.geoparquet", {
+  concurrency: 6,             // parallel range fetches per query (default 6)
+  cacheBytes: 256 * 1024 ** 2 // cross-query LRU byte cache (default 256 MiB; 0 disables)
+});
+const ctl = new AbortController();
+const r = await src.query({ bbox, zoom, attribute: "type", signal: ctl.signal });
+// r.rowGroupsFetched / r.rowGroupsTotal · r.bytesFetched · r.bytesCached · r.requests · r.pruning
 ```
 
 Bootstrap is a suffix range request (file size from `Content-Range`) + the footer. WASM parses
 the footer and exposes per-row-group **bbox + scale statistics** and byte ranges; the reader
-prunes row groups by viewport + scale and fetches only the surviving spans, then decodes +
+prunes row groups by viewport + scale and fetches only the surviving column chunks, then decodes +
 selects them in WASM. The full file (and the index blob) is never downloaded. Requires an
-HTTP server that honours `Range` (S3, most CDNs, object storage).
+HTTP server that honours `Range` (S3, most CDNs, object storage) — a host that answers range
+requests with `200` + the full body is rejected loudly instead of silently downloading the file.
+
+Cloud-latency behaviour (S3 & friends):
+
+- **Parallel fetches** — the surviving byte spans are requested with up to `concurrency` ranged
+  GETs in flight, instead of one round-trip at a time.
+- **LRU byte cache** — fetched column chunks are kept (keyed by byte range, `cacheBytes` budget),
+  so pans/zooms over the same area are served from memory; a repeated viewport query costs zero
+  network. `r.bytesCached` reports how much of a query came from the cache.
+- **`signal`** — pass an `AbortSignal` to cancel a stale in-flight query when the view moves on.
+- **`prefetch()`** — `src.prefetch({ bbox, zoom, attribute, signal })` warms the byte cache in
+  the background (no decode) for a padded viewport at the current **and next finer** LOD, so
+  pans and zoom-ins render from memory instead of an empty map. Fire-and-forget after each
+  render; abort it when the view changes.
+- **`tile_pyramid` pruning** — files written with `output.tile_pyramid: true` embed a
+  `{z}/{x}/{y}` → row-group directory (GPLD kind 18). The reader fetches it lazily (once) and
+  resolves the viewport's row groups by tile lookup instead of a linear stats scan, re-verifying
+  candidates against footer stats; outside the directory's zoom range it falls back to the scan.
+  `r.pruning` is `"tile_pyramid"` or `"stats_scan"`.
 
 ## Compression
 

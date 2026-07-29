@@ -73,12 +73,12 @@ export class GPLODCollection {
    * Query all intersecting shards and merge.  Returns
    *   { count, scale, zoom, geometryType, geomColumn, binary, attributes, perShard }
    */
-  async query({ bbox, zoom, scale, attributes = [] }) {
+  async query({ bbox, zoom, scale, attributes = [], signal }) {
     const hits = this.route(bbox);
     const results = await Promise.all(
       hits.map(async (s) => {
         const src = await this._source(s.url);
-        const result = await Promise.resolve(src.query({ bbox, zoom, scale, attributes }));
+        const result = await Promise.resolve(src.query({ bbox, zoom, scale, attributes, signal }));
         return { id: s.id, result };
       })
     );
