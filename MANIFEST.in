@@ -1,0 +1,8 @@
+include geoparquet_lod/_csrc/*.cpp
+include geoparquet_lod/_csrc/*.sh
+include geoparquet_lod/_csrc/vendor/*.h
+include geoparquet_lod/_csrc/vendor/*.md
+include geoparquet_lod/_rs/Cargo.toml
+include geoparquet_lod/_rs/build.sh
+recursive-include geoparquet_lod/_rs/src *.rs
+include geoparquet_lod/_rs/.cargo/config.toml

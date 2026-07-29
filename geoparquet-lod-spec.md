@@ -104,11 +104,18 @@ An empty `geometric_levels` means readers always use the primary geometry. An em
 
 ```json
 {
-  "curve": "hilbert",            // "hilbert" | "z" | "geohash" | "none"
+  "curve": "hilbert",            // "hilbert" | "z"/"morton" | "geohash" | "s2" | "h3" | "none"
   "sort_point": "centroid",      // "centroid" | "first_vertex" | "bbox_min"
+  "engine": null,                // optional: pick an ordering engine (null = curve default)
+  "resolution": null,            // optional: DGGS curve cell resolution (null = finest)
   "row_group_rows": 75000
 }
 ```
+
+`curve` is an **open identifier** (§2). The reference writer ships Hilbert and Morton/Z (pure
+numpy), and the DGGS curves `geohash` / `s2` / `h3` (sort by cell id; an S2 id is itself
+Hilbert-ordered on the sphere), each with optional native Rust engines. Ordering is transparent
+to correctness — it only affects pruning quality — so a reader never needs to know the curve.
 
 `curve` is informational; ordering is transparent to correctness and affects only pruning quality. `sort_point` declares the representative point used to sort non-point geometries. `row_group_rows` is the target row-group size used by the writer; advisory.
 
@@ -442,6 +449,12 @@ The manifest `kind` string and the blob `kind_code` MUST agree. Readers MAY vali
 | `hilbert_range` | 6 | Per-page `[min_hilbert, max_hilbert]` + page bbox. Featherweight; range lookups on the curve value. |
 
 `kind_code` values 0–6 are reserved as above. Implementations defining new kinds MUST use a `kind` string and SHOULD coordinate a `kind_code` to avoid collision. Unknown `kind` → fallback (§7.5).
+
+Like `method` (§5.3), an index `kind` may have multiple **engines** (implementations), selected per index via `engine` and recorded in the descriptor; an engine whose library is unavailable is handled by the §8.4 capability model (strict fails loud, best-effort omits). The reference writer builds `rtree_scale` (the scale-fused payload below, read by the browser reader), `hilbert_rtree` and `kdtree` (the `geo-index` crate's flatbush byte layout), and `grid`; `quadtree` and `hilbert_range` are reserved kind codes with no builder yet. A kind whose serialized layout is not `rtree_scale`'s is self-identifying via its `kind_code`, so adding one never affects an unaware reader.
+
+#### 7.4.2 DGGS cell-id columns (optional)
+
+A writer **MAY** also emit **discrete global grid** cell ids — **S2**, **H3**, or **Geohash** — as plain `UINT64` columns (`cell_columns` in the recipe), one cell per feature at a chosen resolution. These are ordinary columns an unaware reader ignores (like generalized geometry columns, §5.1); they are recorded under `geo_lod.dggs` as `{column, system, resolution, engine}`. They enable cell-range queries, exact hierarchical roll-up (S2), and hex aggregation/joins (H3) by reader/engines that understand them, and may also be used as the ordering `curve`. The cell id is **canonical** for its system, so the choice of encoder engine (e.g. `h3o` vs `h3-py`) is a pure performance/packaging decision and never changes a column's values.
 
 ### 7.4.1 `rtree_scale` payload (normative)
 
